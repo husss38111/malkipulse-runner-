@@ -5,7 +5,7 @@ const key=process.env.UW_STREAM_RUNNER_KEY,providerKey=process.env.UNUSUAL_WHALE
 if(!providerKey)throw Error('Missing provider credential');
 if(!key||key.length<32)throw Error('Missing stream runner credential');
 const instance=randomUUID(),prices=new Map(),quotes=new Map(),channels=new Set();
-let socket,state='disconnected',connectedAt=null,stopped=false,lastLease=0,retry=1000,apiKey,lastFrame=0,flushing=false,pongAt=0;
+let socket,state='disconnected',connectedAt=null,stopped=false,lastLease=0,retry=1000,apiKey,lastFrame=0,flushing=false,pongAt=0,historyProbed=false;
 const log=(event,extra={})=>console.log(JSON.stringify({event,...extra}));
 async function post(path,body){
  const r=await fetch(ORIGIN+'/api/uw-stream/'+path,{method:'POST',headers:{'content-type':'application/json','x-uw-stream-key':key},body:JSON.stringify({instance,...body}),redirect:'error',signal:AbortSignal.timeout(10000)});
@@ -43,7 +43,7 @@ async function connect(){
  await new Promise(resolve=>{
   channels.clear();socket=new WebSocket(url,{headers:{'User-Agent':'MalkiPulse-Internal-Evaluation/1.0'},handshakeTimeout:15000,maxPayload:1000000});const current=socket;
   const timeout=setTimeout(()=>current.close(),15000);
-  current.addEventListener('open',()=>{clearTimeout(timeout);state='connected';connectedAt=Date.now();lastFrame=Date.now();pongAt=Date.now();log('socket-connected');for(const channel of ['price','quotes'])current.send(JSON.stringify({channel,msg_type:'join'}));});
+  current.addEventListener('open',()=>{clearTimeout(timeout);state='connected';connectedAt=Date.now();lastFrame=Date.now();pongAt=Date.now();log('socket-connected');if(!historyProbed){historyProbed=true;post('history-check',{}).then(data=>log('history-check',{rows:data.rows})).catch(e=>log('history-check-failed',{status:e.status||null}));}for(const channel of ['price','quotes'])current.send(JSON.stringify({channel,msg_type:'join'}));});
   current.on('pong',()=>{pongAt=Date.now();});
   current.addEventListener('message',e=>message(e.data));
   current.addEventListener('error',()=>{log('socket-error');current.close();});
