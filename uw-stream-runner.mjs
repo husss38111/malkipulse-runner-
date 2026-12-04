@@ -1,0 +1,72 @@
+import WebSocket from 'ws';
+import {randomUUID} from 'node:crypto';
+const ORIGIN='https://malkipulse.com',EXPIRY=Date.parse('2026-12-05T01:00:00Z');
+const key=process.env.UW_STREAM_RUNNER_KEY,providerKey=process.env.UNUSUAL_WHALES_API_KEY;
+if(!providerKey)throw Error('Missing provider credential');
+if(!key||key.length<32)throw Error('Missing stream runner credential');
+const instance=randomUUID(),prices=new Map(),quotes=new Map(),channels=new Set();
+let socket,state='disconnected',connectedAt=null,stopped=false,lastLease=0,retry=1000,apiKey,lastFrame=0,flushing=false,pongAt=0;
+const log=(event,extra={})=>console.log(JSON.stringify({event,...extra}));
+async function post(path,body){
+ const r=await fetch(ORIGIN+'/api/uw-stream/'+path,{method:'POST',headers:{'content-type':'application/json','x-uw-stream-key':key},body:JSON.stringify({instance,...body}),redirect:'error',signal:AbortSignal.timeout(10000)});
+ if(!r.ok){await r.body?.cancel();throw Object.assign(Error('Stream receiver request failed'),{status:r.status});}
+ return r.json();
+}
+function rows(){
+ const now=Date.now();for(const [symbol,row] of prices)if(now-row.time>120000)prices.delete(symbol);
+ return [...prices.values()].filter(x=>x.price<=60).sort((a,b)=>b.volume-a.volume).slice(0,200).map(row=>({...row,...quotes.get(row.ticker)}));
+}
+async function report(){await post('ingest',{state,connectedAt,channels:[...channels],rows:rows()});}
+function message(raw){
+ if(typeof raw!=='string'||raw.length>1000000)return;
+ let frame;try{frame=JSON.parse(raw)}catch{return}
+ if(!Array.isArray(frame)||frame.length!==2)return;
+ lastFrame=Date.now();const [channel,p]=frame;
+ if(!['price','quotes'].includes(channel)||!p||typeof p!=='object')return;
+ if(p.status){if(p.status==='ok'){channels.add(channel);state=channels.size===2?'subscribed':'connected';retry=1000;log('channel-joined',{channel});}else{state='access-denied';log('channel-denied',{channel});socket?.close();}return;}
+ if(!/^[A-Z][A-Z0-9.-]{0,14}$/.test(p.ticker||''))return;
+ if(channel==='price'){
+  const price=Number(p.close),volume=Number(p.vol),time=Number(p.time),now=Date.now();
+  if(!Number.isFinite(price)||price<=0||price>60||!Number.isSafeInteger(volume)||volume<0||!Number.isSafeInteger(time)||time>now||now-time>120000)return;
+  if(!prices.has(p.ticker)||prices.get(p.ticker).time<=time)prices.set(p.ticker,{ticker:p.ticker,price,volume,time});
+  if(prices.size>20000)prices.delete(prices.keys().next().value);
+ }else{
+  const bid=Number(p.bid),ask=Number(p.ask);
+  if(!Number.isFinite(bid)||bid<=0||!Number.isFinite(ask)||ask<bid||bid>60)return;
+  quotes.set(p.ticker,{bid,ask,quoteReceivedAt:Date.now()});
+  if(quotes.size>20000)quotes.delete(quotes.keys().next().value);
+ }
+}
+async function connect(){
+ const lease=await post('bootstrap',{});apiKey=providerKey;lastLease=Date.now();
+ const url=new URL('wss://api.unusualwhales.com/socket');url.searchParams.set('token',apiKey);
+ await new Promise(resolve=>{
+  channels.clear();socket=new WebSocket(url,{headers:{'User-Agent':'MalkiPulse-Internal-Evaluation/1.0'},handshakeTimeout:15000,maxPayload:1000000});const current=socket;
+  const timeout=setTimeout(()=>current.close(),15000);
+  current.addEventListener('open',()=>{clearTimeout(timeout);state='connected';connectedAt=Date.now();lastFrame=Date.now();pongAt=Date.now();log('socket-connected');for(const channel of ['price','quotes'])current.send(JSON.stringify({channel,msg_type:'join'}));});
+  current.on('pong',()=>{pongAt=Date.now();});
+  current.addEventListener('message',e=>message(e.data));
+  current.addEventListener('error',()=>{log('socket-error');current.close();});
+  current.addEventListener('close',()=>{clearTimeout(timeout);state='disconnected';channels.clear();log('socket-closed');resolve();});
+ });
+ apiKey=null;
+}
+const interval=setInterval(async()=>{
+ if(stopped||flushing)return;
+ if(Date.now()>=EXPIRY){stopped=true;socket?.close();clearInterval(interval);log('trial-expired');return;}
+ if(!socket||socket.readyState!==WebSocket.OPEN)return;
+ flushing=true;
+ try{
+  if(Date.now()-pongAt>45000){socket.terminate();return;}
+  socket.ping();
+  if(Date.now()-lastLease>=10000){await post('bootstrap',{});lastLease=Date.now();}
+  await report();
+  // Quiet out-of-session sockets are allowed. Transport close/errors trigger reconnect.
+ }catch(e){log('receiver-error',{status:e.status||null});state='disconnected';socket?.close();}finally{flushing=false;}
+},5000);
+for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>{stopped=true;clearInterval(interval);socket?.close();setTimeout(()=>process.exit(0),2000).unref();});
+while(!stopped&&Date.now()<EXPIRY){
+ try{await connect()}catch(e){log('connect-failed',{status:e.status||null});}
+ if(stopped)break;await new Promise(r=>setTimeout(r,retry));retry=Math.min(60000,retry*2);
+}
+clearInterval(interval);log('runner-stopped');
