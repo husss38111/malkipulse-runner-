@@ -12,6 +12,18 @@ async function post(path,body){
  if(!r.ok){await r.body?.cancel();throw Object.assign(Error('Stream receiver request failed'),{status:r.status});}
  return r.json();
 }
+async function verifyDaily(){
+ for(const ticker of ['MNTS','BOOM','AAPL']){
+  try{
+   const r=await fetch('https://api.unusualwhales.com/api/stock/'+ticker+'/ohlc/1d?timeframe=2Y&limit=2500',{headers:{authorization:'Bearer '+providerKey,accept:'application/json','User-Agent':'MalkiPulse-Internal-Evaluation/1.0'},redirect:'error',signal:AbortSignal.timeout(15000)});
+   if(!r.ok){await r.body?.cancel();log('daily-history',{ticker,status:r.status});continue;}
+   const text=await r.text();if(text.length>1500000)throw Error('size');
+   const data=JSON.parse(text),items=Array.isArray(data.data)?data.data:[];
+   const days=[...new Set(items.filter(row=>row.market_time==='r'&&/^\d{4}-\d{2}-\d{2}$/.test(row.date)).map(row=>row.date))].sort();
+   log('daily-history',{ticker,status:200,rawRows:items.length,regularDays:days.length,lastDate:days.at(-1)||null,fields:items[0]?Object.keys(items[0]):[]});
+  }catch(e){log('daily-history',{ticker,state:'unavailable',error:e.name});}
+ }
+}
 function rows(){
  const now=Date.now();for(const [symbol,row] of prices)if(now-row.time>120000)prices.delete(symbol);
  return [...prices.values()].filter(x=>x.price<=60).sort((a,b)=>b.volume-a.volume).slice(0,200).map(row=>({...row,...quotes.get(row.ticker)}));
@@ -43,7 +55,7 @@ async function connect(){
  await new Promise(resolve=>{
   channels.clear();socket=new WebSocket(url,{headers:{'User-Agent':'MalkiPulse-Internal-Evaluation/1.0'},handshakeTimeout:15000,maxPayload:1000000});const current=socket;
   const timeout=setTimeout(()=>current.close(),15000);
-  current.addEventListener('open',()=>{clearTimeout(timeout);state='connected';connectedAt=Date.now();lastFrame=Date.now();pongAt=Date.now();log('socket-connected');if(!historyProbed){historyProbed=true;post('history-check',{}).then(data=>log('history-check',{rows:data.rows})).catch(e=>log('history-check-failed',{status:e.status||null}));}for(const channel of ['price','quotes'])current.send(JSON.stringify({channel,msg_type:'join'}));});
+  current.addEventListener('open',()=>{clearTimeout(timeout);state='connected';connectedAt=Date.now();lastFrame=Date.now();pongAt=Date.now();log('socket-connected');if(!historyProbed){historyProbed=true;verifyDaily().catch(()=>log('history-check-failed'));}for(const channel of ['price','quotes'])current.send(JSON.stringify({channel,msg_type:'join'}));});
   current.on('pong',()=>{pongAt=Date.now();});
   current.addEventListener('message',e=>message(e.data));
   current.addEventListener('error',()=>{log('socket-error');current.close();});
