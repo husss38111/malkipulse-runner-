@@ -8,7 +8,7 @@ const instance=randomUUID(),prices=new Map(),quotes=new Map(),sentAt=new Map(),m
 let socket,state='disconnected',connectedAt=null,stopped=false,lastLease=0,retry=1000,apiKey,lastFrame=0,flushing=false,pongAt=0,historyProbed=false;
 const log=(event,extra={})=>console.log(JSON.stringify({event,...extra}));
 async function post(path,body){
- const r=await fetch(ORIGIN+'/api/uw-stream/'+path,{method:'POST',headers:{'content-type':'application/json','x-uw-stream-key':key},body:JSON.stringify({instance,...body}),redirect:'error',signal:AbortSignal.timeout(10000)});
+ const r=await fetch(ORIGIN+'/api/uw-stream/'+path,{method:'POST',headers:{'content-type':'application/json','x-uw-stream-key':key},body:JSON.stringify({instance,protocolVersion:2,...body}),redirect:'error',signal:AbortSignal.timeout(10000)});
  if(!r.ok){await r.body?.cancel();throw Object.assign(Error('Stream receiver request failed'),{status:r.status});}
  return r.json();
 }
