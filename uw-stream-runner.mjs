@@ -4,7 +4,7 @@ const ORIGIN='https://malkipulse.com',EXPIRY=Date.parse('2026-12-05T01:00:00Z');
 const key=process.env.UW_STREAM_RUNNER_KEY,providerKey=process.env.UNUSUAL_WHALES_API_KEY;
 if(!providerKey)throw Error('Missing provider credential');
 if(!key||key.length<32)throw Error('Missing stream runner credential');
-const instance=randomUUID(),prices=new Map(),quotes=new Map(),channels=new Set();
+const instance=randomUUID(),prices=new Map(),quotes=new Map(),sentAt=new Map(),movement=new Map(),channels=new Set();
 let socket,state='disconnected',connectedAt=null,stopped=false,lastLease=0,retry=1000,apiKey,lastFrame=0,flushing=false,pongAt=0,historyProbed=false;
 const log=(event,extra={})=>console.log(JSON.stringify({event,...extra}));
 async function post(path,body){
@@ -24,9 +24,19 @@ async function verifyDaily(){
   }catch(e){log('daily-history',{ticker,state:'unavailable',error:e.name});}
  }
 }
+export function selectStreamRows(input,{now,sentAt,movement,limit=200}){
+ const fresh=input.filter(x=>x.time<=now&&now-x.time<=120000&&x.price>0&&x.price<=60);
+ const selected=new Map(),take=(list,count)=>{let added=0;for(const row of list){if(selected.size>=limit||added>=count)break;if(!selected.has(row.ticker)){selected.set(row.ticker,row);added++;}}};
+ take([...fresh].sort((a,b)=>b.volume-a.volume),Math.floor(limit*.4));
+ const gain=row=>{const base=movement.get(row.ticker);return base&&base.at<row.time&&row.time-base.at<=120000?(row.price/base.price-1)*100:0};
+ take([...fresh].filter(row=>gain(row)>0).sort((a,b)=>gain(b)-gain(a)||b.volume-a.volume),Math.floor(limit*.3));
+ take([...fresh].sort((a,b)=>(sentAt.get(a.ticker)||0)-(sentAt.get(b.ticker)||0)||b.time-a.time||a.ticker.localeCompare(b.ticker)),limit-selected.size);
+ for(const row of selected.values())sentAt.set(row.ticker,now);
+ return [...selected.values()];
+}
 function rows(){
- const now=Date.now();for(const [symbol,row] of prices)if(now-row.time>120000)prices.delete(symbol);
- return [...prices.values()].filter(x=>x.price<=60).sort((a,b)=>b.volume-a.volume).slice(0,200).map(row=>({...row,...quotes.get(row.ticker)}));
+ const now=Date.now();for(const [symbol,row] of prices)if(now-row.time>120000){prices.delete(symbol);sentAt.delete(symbol);movement.delete(symbol);quotes.delete(symbol);}
+ return selectStreamRows([...prices.values()],{now,sentAt,movement}).map(row=>({...row,...quotes.get(row.ticker)}));
 }
 async function report(){await post('ingest',{state,connectedAt,channels:[...channels],rows:rows()});}
 function message(raw){
@@ -40,7 +50,10 @@ function message(raw){
  if(channel==='price'){
   const price=Number(p.close),volume=Number(p.vol),time=Number(p.time),now=Date.now();
   if(!Number.isFinite(price)||price<=0||price>60||!Number.isSafeInteger(volume)||volume<0||!Number.isSafeInteger(time)||time>now||now-time>120000)return;
-  if(!prices.has(p.ticker)||prices.get(p.ticker).time<=time)prices.set(p.ticker,{ticker:p.ticker,price,volume,time});
+  if(!prices.has(p.ticker)||prices.get(p.ticker).time<=time){
+   const base=movement.get(p.ticker);if(!base||time-base.at>120000)movement.set(p.ticker,{price,at:time});
+   prices.set(p.ticker,{ticker:p.ticker,price,volume,time});
+  }
   if(prices.size>20000)prices.delete(prices.keys().next().value);
  }else{
   const bid=Number(p.bid),ask=Number(p.ask);
