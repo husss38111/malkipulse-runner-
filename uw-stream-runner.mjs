@@ -5,11 +5,23 @@ const key=process.env.UW_STREAM_RUNNER_KEY,providerKey=process.env.UNUSUAL_WHALE
 if(!providerKey)throw Error('Missing provider credential');
 if(!key||key.length<32)throw Error('Missing stream runner credential');
 const instance=randomUUID(),prices=new Map(),quotes=new Map(),sentAt=new Map(),movement=new Map(),channels=new Set();
-let socket,state='disconnected',connectedAt=null,stopped=false,lastLease=0,retry=1000,apiKey,lastFrame=0,flushing=false,pongAt=0,historyProbed=false,accessExpiresAt=null,paid=false;
+let socket,state='disconnected',connectedAt=null,stopped=false,lastLease=0,retry=1000,apiKey,lastFrame=0,flushing=false,pongAt=0,historyProbed=false,accessExpiresAt=null,paid=false,receiverFailures=0;
 const log=(event,extra={})=>console.log(JSON.stringify({event,...extra}));
+export function parseRetryAfter(value,now=Date.now()){
+ if(value==null||value.trim()==='')return 0;
+ const ms=/^\d+$/.test(value.trim())?Number(value.trim())*1000:Date.parse(value)-now;
+ return Number.isFinite(ms)?Math.min(2147483647,Math.max(0,ms)):0;
+}
+export function receiverFailurePolicy({stage,status,failures,leaseAge,expiresAt,now,paid,retryAfterMs=0,currentRetry=1000}){
+ const temporary=[500,502,503,504].includes(status);
+ const validLease=Number.isFinite(leaseAge)&&leaseAge>=0&&leaseAge<15000&&(paid?expiresAt===null:Number.isSafeInteger(expiresAt)&&expiresAt>now+5000);
+ const defer=stage==='ingest'&&temporary&&failures===1&&validLease&&retryAfterMs<=5000;
+ const minimum=status===409?15000:[401,403,410].includes(status)?60000:status===429?30000:temporary?3000:1000;
+ return {defer,retryMs:Math.max(currentRetry,minimum,retryAfterMs)};
+}
 async function post(path,body){
  const r=await fetch(ORIGIN+'/api/uw-stream/'+path,{method:'POST',headers:{'content-type':'application/json','x-uw-stream-key':key},body:JSON.stringify({instance,protocolVersion:2,...body}),redirect:'error',signal:AbortSignal.timeout(10000)});
- if(!r.ok){await r.body?.cancel();throw Object.assign(Error('Stream receiver request failed'),{status:r.status});}
+ if(!r.ok){const retryAfterMs=parseRetryAfter(r.headers.get('retry-after'));await r.body?.cancel();throw Object.assign(Error('Stream receiver request failed'),{status:r.status,path,retryAfterMs});}
  return r.json();
 }
 async function verifyDaily(){
@@ -36,9 +48,13 @@ export function selectStreamRows(input,{now,sentAt,movement,limit=200}){
 }
 function rows(){
  const now=Date.now();for(const [symbol,row] of prices)if(now-row.time>120000){prices.delete(symbol);sentAt.delete(symbol);movement.delete(symbol);quotes.delete(symbol);}
- return selectStreamRows([...prices.values()],{now,sentAt,movement}).map(row=>({...row,...quotes.get(row.ticker)}));
+ return selectStreamRows([...prices.values()],{now,sentAt:new Map(sentAt),movement}).map(row=>({...row,...quotes.get(row.ticker)}));
 }
-async function report(){await post('ingest',{state,connectedAt,channels:[...channels],rows:rows()});}
+async function report(){
+ const batch=rows();
+ await post('ingest',{state,connectedAt,channels:[...channels],rows:batch});
+ const acknowledgedAt=Date.now();for(const row of batch)if(prices.has(row.ticker))sentAt.set(row.ticker,acknowledgedAt);
+}
 function message(raw){
  if(typeof raw!=='string'||raw.length>1000000)return;
  let frame;try{frame=JSON.parse(raw)}catch{return}
@@ -75,7 +91,7 @@ async function connect(){
  await new Promise(resolve=>{
   channels.clear();socket=new WebSocket(url,{headers:{'User-Agent':'MalkiPulse-Internal-Evaluation/1.0'},handshakeTimeout:15000,maxPayload:1000000});const current=socket;
   const timeout=setTimeout(()=>current.close(),15000);
-  current.addEventListener('open',()=>{clearTimeout(timeout);state='connected';connectedAt=Date.now();lastFrame=Date.now();pongAt=Date.now();log('socket-connected');if(!paid&&!historyProbed){historyProbed=true;verifyDaily().catch(()=>log('history-check-failed'));}for(const channel of ['price','quotes'])current.send(JSON.stringify({channel,msg_type:'join'}));});
+  current.addEventListener('open',()=>{clearTimeout(timeout);state='connected';receiverFailures=0;connectedAt=Date.now();lastFrame=Date.now();pongAt=Date.now();log('socket-connected');if(!paid&&!historyProbed){historyProbed=true;verifyDaily().catch(()=>log('history-check-failed'));}for(const channel of ['price','quotes'])current.send(JSON.stringify({channel,msg_type:'join'}));});
   current.on('pong',()=>{pongAt=Date.now();});
   current.addEventListener('message',e=>message(e.data));
   current.on('unexpected-response',(_request,response)=>{log('socket-handshake-rejected',{status:response.statusCode});response.resume();current.terminate();});
@@ -89,17 +105,39 @@ const interval=setInterval(async()=>{
  if(accessExpiresAt!==null&&Date.now()>=accessExpiresAt){socket?.close();return;}
  if(!socket||socket.readyState!==WebSocket.OPEN)return;
  flushing=true;
+ let stage='transport';
  try{
   if(Date.now()-pongAt>45000){socket.terminate();return;}
   socket.ping();
+  stage='bootstrap';
   if(Date.now()-lastLease>=10000)await renewLease();
+  if(accessExpiresAt!==null&&Date.now()>=accessExpiresAt){socket?.close();return;}
+  stage='ingest';
   await report();
+  if(receiverFailures)log('receiver-recovered',{afterFailures:receiverFailures});
+  receiverFailures=0;
   // Quiet out-of-session sockets are allowed. Transport close/errors trigger reconnect.
- }catch(e){log('receiver-error',{status:e.status||null});state='disconnected';socket?.close();}finally{flushing=false;}
+ }catch(e){
+  const now=Date.now(),status=e.status||null;
+  receiverFailures++;
+  const policy=receiverFailurePolicy({stage,status,failures:receiverFailures,leaseAge:now-lastLease,expiresAt:accessExpiresAt,now,paid,retryAfterMs:e.retryAfterMs||0,currentRetry:retry});
+  // A single transient ingest failure may wait for the next fresh batch.
+  // Never defer a failed lease renewal, authorization denial, or lease conflict.
+  if(policy.defer&&!stopped&&socket?.readyState===WebSocket.OPEN){
+   log('receiver-retry-next-tick',{stage,status,consecutive:receiverFailures});return;
+  }
+  retry=policy.retryMs;
+  log('receiver-error',{stage,status,consecutive:receiverFailures,retryMs:retry});
+  state='disconnected';socket?.close();
+ }finally{flushing=false;}
 },5000);
 for(const signal of ['SIGTERM','SIGINT'])process.on(signal,()=>{stopped=true;clearInterval(interval);socket?.close();setTimeout(()=>process.exit(0),2000).unref();});
 while(!stopped){
- try{await connect()}catch(e){log(e.status===410?'awaiting-site-activation':'connect-failed',{status:e.status||null});if(e.status===410)retry=60000;}
+ try{await connect()}catch(e){
+  const status=e.status||null;
+  retry=receiverFailurePolicy({stage:'bootstrap',status,failures:1,leaseAge:Infinity,expiresAt:accessExpiresAt,now:Date.now(),paid,retryAfterMs:e.retryAfterMs||0,currentRetry:retry}).retryMs;
+  log(status===410?'awaiting-site-activation':'connect-failed',{stage:e.path||'bootstrap',status,retryMs:retry});
+ }
  if(stopped)break;await new Promise(r=>setTimeout(r,retry));retry=Math.min(60000,retry*2);
 }
 clearInterval(interval);log('runner-stopped');
